@@ -15,11 +15,13 @@
 │   │   ├── domain/            码头指示灯巡检异常筛选的输入约束、算法和样本生成逻辑
 │   │   │   ├── contract.py    定义观测字段、取值范围和计算参数
 │   │   │   ├── algorithm.py   实现广义 ESD 异常检测
+│   │   │   ├── pairing.py     复校灯/正常灯最优配对（最大对数、最小照度差总和、顺位排序）
 │   │   │   └── fixture.py     生成演示用的合成观测数据
-│   │   ├── models/            读写 PostgreSQL 中的用户、数据集、任务和审计记录
-│   │   ├── routes/            提供登录、数据集导入、任务查询和结果审核接口
-│   │   ├── schemas/           校验数据集和计算任务的请求字段
-│   │   └── services/          处理数据导入、执行计算，并导出审核通过的结果
+│   │   ├── tests/             配对算法暴力对照与 PostgreSQL 端到端/并发测试
+│   │   ├── models/            读写 PostgreSQL 中的用户、数据集、任务、配对与审计记录
+│   │   ├── routes/            提供登录、数据集导入、任务查询、结果审核和配对拆检接口
+│   │   ├── schemas/           校验数据集、计算任务和配对请求字段
+│   │   └── services/          处理数据导入、执行计算、导出结果与配对开拆流程
 │   ├── Dockerfile             构建 API 和后台进程共用的镜像
 │   └── requirements.txt       后端 Python 依赖
 ├── gateway/                   Nginx 入口配置，将 HTTP 请求转发至后端 API
@@ -71,6 +73,29 @@ curl --fail http://127.0.0.1:18289/api/auth/login \
 参数 `mode=all|routine|review` 用于筛选，`limit` 和 `offset` 用于分页。
 按 `review` 返回分组数量和复核数，可把 `group_totals` 中的键传给 `group` 取得组内分页。
 响应包含原始观测批次 SHA-256，便于下游追踪。
+
+## 配对拆检交接
+
+审批通过的复校灯由维修岗与**同批正常灯**配对拆检。配对内核在 `backend/src/domain/pairing.py`：
+
+- 每盏灯最多使用一次；仅当两灯**参考照度**之差不超过 `5` 勒克斯（含边界）时才可配对。
+- 先最大化配对数（能配几对配足几对），再在最大基数匹配中最小化各对照度差之和（试验员目标）；求解用整数微勒克斯代价的匈牙利指派，最优性由 `backend/tests/test_pairing.py` 的暴力枚举对照覆盖。
+- 输出的拆检单按复校顺位 `recheck_order`（广义 ESD 顺位，越小越靠前）升序排列，维修岗先拆顺位靠前的复校灯。
+
+接口（均需登录令牌，任何已激活角色均可调用；写操作记录审计）：
+
+| 方法与路径 | 作用 |
+|---|---|
+| `POST /api/lamp-pairings/preview` | 传入 `{"run_id"}`（可选 `max_lux_delta`，默认 5），返回当前未被领取的正常灯上的最优方案与汇总，不落库 |
+| `POST /api/lamp-pairings` | 为已审批 run 创建配对会话（`planned`），支持 `Idempotency-Key`；创建时已签发拆检单的复校灯不再入池 |
+| `GET /api/lamp-pairings/{id}` | 回读会话、方案快照与全部拆检单 |
+| `POST /api/lamp-pairings/{id}/start` | **开拆**：在批次级咨询锁 + `lamp_claims (dataset_id, barcode)` 唯一约束下，读取当前领取台账、对余灯重新配足、原子领取正常灯并逐对签发拆检单；重复调用返回同一批单据（`idempotent_replay=true`），不重复领灯 |
+| `GET /api/disassembly-orders/{id}` | 凭拆检单回读 `recheck_barcode`、`normal_barcode`、`recheck_order`（复校顺位）、`lux_delta`（照度差）及两灯参考照度 |
+| `POST /api/normal-lamp-claims` | 入库台照常领取正常灯，体 `{"barcode", "run_id" 或 "dataset_id", "note?"}`；已被领走返回 `409 lamp_already_claimed`，复校灯走该接口返回 `422 recheck_lamp_not_normal` |
+| `GET /api/normal-lamp-claims?dataset_id=...` | 领取台账 |
+| `GET /api/runs/{run_id}/lamp-pairings` | 按审批批次列出配对会话 |
+
+`/api/pairings`、`/api/pairing-orders/{id}` 是同义短路径别名。并发语义：入库台领取与开拆并发时，同一批次的领取/开拆事务按 `pg_advisory_xact_lock(hashtextextended(dataset_id::text,0))` 串行化，数据库唯一约束是最终兜底——先提交者拥有该灯，落败方的开拆会基于最新台账对余灯重新求最优配法。每张拆检单对应一对灯，`disassembly_orders` 上另有 `(run_id, recheck_barcode)` 唯一约束保证同一批复校灯只拆一次。端到端与 8 轮并发竞态验证见 `backend/tests/test_pairing_api.py`（需要 PostgreSQL；不可用时自动跳过）。
 
 ## 观测与算法
 
